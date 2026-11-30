@@ -1,0 +1,134 @@
+from datetime import datetime, timedelta, timezone
+import os
+import pandas as pd
+import requests
+
+# 強制使用台灣時區 (UTC+8)，避免雲端伺服器時差導致日期與時間錯誤
+TW_TZ = timezone(timedelta(hours=8))
+
+CLIENT_ID = os.environ.get("TDX_CLIENT_ID", "").strip()
+CLIENT_SECRET = os.environ.get("TDX_CLIENT_SECRET", "").strip()
+
+
+def get_token():
+    url = "https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token"
+    res = requests.post(
+        url,
+        data={
+            "grant_type": "client_credentials",
+            "client_id": CLIENT_ID,
+            "client_secret": CLIENT_SECRET,
+        },
+        timeout=15,
+    )
+    res.raise_for_status()
+    return res.json()["access_token"]
+
+
+def save_static_data(headers, today_str):
+    """一次性下載靜態資料：MOOVO站點座標、公車站牌座標、今日台鐵彰化站時刻表"""
+    if not os.path.exists("static_moovo_stations.csv"):
+        r = requests.get(
+            "https://tdx.transportdata.tw/api/basic/v2/Bike/Station/City/ChanghuaCounty?%24format=JSON",
+            headers=headers,
+            timeout=15,
+        ).json()
+        pd.json_normalize(r).to_csv(
+            "static_moovo_stations.csv", index=False, encoding="utf-8-sig"
+        )
+
+    if not os.path.exists("static_bus_stops.csv"):
+        r = requests.get(
+            "https://tdx.transportdata.tw/api/basic/v2/Bus/Stop/City/ChanghuaCounty?%24format=JSON",
+            headers=headers,
+            timeout=15,
+        ).json()
+        pd.json_normalize(r).to_csv(
+            "static_bus_stops.csv", index=False, encoding="utf-8-sig"
+        )
+
+    tra_file = f"static_tra_changhua_{today_str}.csv"
+    if not os.path.exists(tra_file):
+        r = requests.get(
+            f"https://tdx.transportdata.tw/api/basic/v2/Rail/TRA/DailyTimetable/Station/3360/{today_str}?%24format=JSON",
+            headers=headers,
+            timeout=15,
+        ).json()
+        pd.json_normalize(r).to_csv(tra_file, index=False, encoding="utf-8-sig")
+
+
+def collect_realtime_snapshot():
+    """單次抓取 MOOVO 車況與公車預估到站時間（由 GitHub Actions 每 5 分鐘自動排程觸發）"""
+    token = get_token()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    now_tw = datetime.now(TW_TZ)
+    now_str = now_tw.strftime("%Y-%m-%d %H:%M:%S")
+    today_str = now_tw.strftime("%Y-%m-%d")
+
+    save_static_data(headers, today_str)
+
+    # A. 抓取 MOOVO 即時車輛數（鎖定固定欄位順序，防止 0 輛時欄位位移）
+    bike_url = "https://tdx.transportdata.tw/api/basic/v2/Bike/Availability/City/ChanghuaCounty?%24format=JSON"
+    bike_data = requests.get(bike_url, headers=headers, timeout=15).json()
+    df_bike = pd.json_normalize(bike_data)
+    df_bike["FetchTime"] = now_str
+
+    bike_cols = [
+        "StationUID",
+        "StationID",
+        "ServiceStatus",
+        "ServiceType",
+        "AvailableRentBikes",
+        "AvailableReturnBikes",
+        "SrcUpdateTime",
+        "UpdateTime",
+        "AvailableRentBikesDetail.GeneralBikes",
+        "AvailableRentBikesDetail.ElectricBikes",
+        "FetchTime",
+    ]
+    df_bike = df_bike.reindex(columns=bike_cols)
+
+    bike_file = f"log_moovo_{today_str}.csv"
+    df_bike.to_csv(
+        bike_file,
+        mode="a",
+        header=not os.path.exists(bike_file),
+        index=False,
+        encoding="utf-8-sig",
+    )
+
+    # B. 抓取彰化市區公車預估到站時間 (N1)
+    bus_url = "https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/Streaming/City/ChanghuaCounty?%24format=JSON"
+    bus_data = requests.get(bus_url, headers=headers, timeout=15).json()
+    df_bus = pd.json_normalize(bus_data)
+
+    keep_cols = [
+        "RouteUID",
+        "RouteName.Zh_tw",
+        "Direction",
+        "StopUID",
+        "StopName.Zh_tw",
+        "EstimateTime",
+        "StopStatus",
+        "UpdateTime",
+    ]
+    df_bus = df_bus.reindex(columns=keep_cols)
+    df_bus["FetchTime"] = now_str
+
+    bus_file = f"log_bus_n1_{today_str}.csv"
+    df_bus.to_csv(
+        bus_file,
+        mode="a",
+        header=not os.path.exists(bus_file),
+        index=False,
+        encoding="utf-8-sig",
+    )
+
+    print(
+        f"[{now_str} TST] 成功寫入 -> MOOVO: {len(df_bike)} 站 | 公車動態: {len(df_bus)} 筆"
+    )
+
+
+if __name__ == "__main__":
+    collect_realtime_snapshot()
